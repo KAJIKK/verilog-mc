@@ -1,7 +1,9 @@
+import argparse
 import mcschematic
 import shutil
 import os
 import sys
+import constraints
 import netlist_parser
 from intermediate_circuit import IntermediateCircuit
 
@@ -67,7 +69,7 @@ def resolve_redstone_wires(block_map):
         
     return new_map
 
-def generate_circuit_schematic(json_filepath, filename):
+def generate_circuit_schematic(json_filepath, filename, pins=None, write_pins=None, strict_pins=False):
     print(f"Parsing {json_filepath}...")
     graph = netlist_parser.parse_yosys_json(json_filepath)
     if graph.lut_stats.get('mapping') == 'hybrid':
@@ -77,11 +79,22 @@ def generate_circuit_schematic(json_filepath, filename):
     elif graph.lut_stats:
         print(f'LUT packing: {graph.lut_stats["original_luts"]} mapped LUTs -> '
               f'{graph.lut_stats["packed_luts"]} multi-output macros')
-    
+
+    pin_plan = None
+    if pins:
+        pin_plan = constraints.resolve(constraints.parse_pcf(pins), graph, strict=strict_pins)
+        row = f", output row z={pin_plan.output_z}" if pin_plan.output_z is not None else ""
+        print(f"Pin constraints from {pins}: {len(pin_plan.inputs)} inputs, "
+              f"{len(pin_plan.outputs)} outputs fixed{row}")
+        if pin_plan.unconstrained:
+            print(f"  Auto-placing {len(pin_plan.unconstrained)}: {' '.join(pin_plan.unconstrained)}")
+
     print("Building intermediate circuit layers...")
     ic = IntermediateCircuit()
     ic.load_graph(graph)
-    
+    if pin_plan:
+        ic.set_pin_plan(pin_plan)
+
     print("Generating gate blueprints...")
     ic.build_gates()
     
@@ -90,7 +103,10 @@ def generate_circuit_schematic(json_filepath, filename):
     
     print("Assembling final circuit...")
     circuit, sources, gate_repeaters = ic.gen_circuit()
-    
+    if write_pins:
+        constraints.write_pcf(write_pins, ic.io_positions, source=json_filepath)
+        print(f"Wrote pinout to {write_pins}")
+
     # Save debug SVG
     svg_filename = f"{filename}_debug.svg"
     ic.save_debug_svg(svg_filename)
@@ -164,10 +180,20 @@ def generate_circuit_schematic(json_filepath, filename):
     print(f"Copied {filename}.schem to {target_dir}")
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python generate_schem.py <path_to_json>")
-        sys.exit(1)
-        
-    filepath = sys.argv[1]
-    filename = os.path.splitext(os.path.basename(filepath))[0]
-    generate_circuit_schematic(filepath, filename)
+    parser = argparse.ArgumentParser(description="Generate a Minecraft schematic from a Yosys JSON netlist.")
+    parser.add_argument("json", help="synthesized netlist, e.g. output/adder4.json")
+    parser.add_argument("--pins", metavar="FILE",
+                        help="pin constraints (PCF style: 'set_io <port[bit]> <x> <z>')")
+    parser.add_argument("--write-pins", metavar="FILE",
+                        help="write the final pinout as a constraint file, e.g. to lock it")
+    parser.add_argument("--strict-pins", action="store_true",
+                        help="with --pins, require a constraint for every port bit")
+    args = parser.parse_args()
+    if args.strict_pins and not args.pins:
+        parser.error("--strict-pins needs --pins")
+
+    filename = os.path.splitext(os.path.basename(args.json))[0]
+    try:
+        generate_circuit_schematic(args.json, filename, args.pins, args.write_pins, args.strict_pins)
+    except constraints.ConstraintError as error:
+        sys.exit(f"error: {error}")

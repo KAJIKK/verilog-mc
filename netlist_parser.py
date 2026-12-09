@@ -104,9 +104,13 @@ def parse_yosys_data(data, *, pack_luts=True,hybrid_luts=False,gate_cost_scale=1
     # Process Cells (Gates)
     for cell_name, cell_info in cells.items():
         cell_type = cell_info.get("type")
+        if cell_type == "$scopeinfo":
+            # Hierarchy debug markers left by flatten; they have no logic or
+            # connections and would otherwise become stray relays in row 0.
+            continue
         connections = cell_info.get("connections", {})
         port_directions = cell_info.get("port_directions", {})
-        
+
         v = Vertex(cell_name, VertexType.FUNCTION, func_type=cell_type,
                    input_bits={}, output_bits={}, bits=[],parameters=cell_info.get('parameters',{}))
         graph.add_vertex(v)

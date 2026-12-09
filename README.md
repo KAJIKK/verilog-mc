@@ -124,6 +124,49 @@ Verified in the `flat` world using Minecraft MCP and WorldEdit 7.4.6-beta-02:
 - A real MCP right-click on `a[0]` also verified the transition
   `15 + 15 = 30` → `14 + 15 = 29` → `15 + 15 = 30`.
 
+## Pin constraints
+
+`--pins FILE` fixes where top-level port bits sit on the floor plan. The file
+uses a PCF-style syntax (like nextpnr's `.pcf`), one pin per line:
+
+```text
+# adder4.pcf: buses in bit order
+set_io a[0]    0  0    # input wool at x=0 on the z=0 edge
+set_io a[1]    2  0
+set_io b[0]   10  0
+set_io sum[0]  0 70    # output lamp; every output shares one row
+```
+
+- `<x> <z>` are schematic-local coordinates of the input wool or output lamp
+  (y=0). (0, 0) is the WorldEdit paste origin.
+- Names match the IO sign labels: `port[i]` (0-based, LSB first) or `port`
+  for one-bit ports. Unknown names are rejected with the list of valid ones.
+- Inputs must be on the z=0 edge. All outputs share one row, so give them one
+  z. A z beyond the routed length extends every output wire straight south,
+  and the repeater postprocessor restores its power. A shorter z stops
+  generation and reports the minimum. Moving pins changes the routed length,
+  so read the minimum off a run with the final x positions.
+- Pins on one edge need at least 2 blocks between origins; odd x is allowed.
+- Unlisted pins are auto-placed around the fixed ones. `--strict-pins`
+  requires every port bit. Constraints need the default compact placement.
+
+`--write-pins FILE` writes the final pinout in the same format, so a run can
+be locked and then edited:
+
+```bash
+python3 generate_schem.py output/adder4.json --write-pins adder4.pcf
+python3 generate_schem.py output/adder4.json --pins adder4.pcf
+```
+
+Constraining pins costs area. The four-bit adder with buses in bit order
+(`a` at x=0–6, `b` at x=10–16, `sum` at x=0–8) needs its outputs at z ≥ 68.
+At z=70 it is **41×7×71** with 44 routing repeaters, versus the unconstrained
+**41×5×59** with 29. Its sign labels were checked at all 13 requested positions.
+
+```bash
+python3 -m unittest tests.test_pin_constraints -v
+```
+
 ## Sequential example: one-bit D latch
 
 `dlatch.v` infers a positive-enable, level-sensitive D latch:

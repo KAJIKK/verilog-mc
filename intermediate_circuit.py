@@ -1,4 +1,5 @@
 from netlist_parser import VertexType, Vertex, Graph
+from constraints import ConstraintError
 from router import route as route_new
 from logic_gates import LogicGates, Circuit
 
@@ -31,6 +32,22 @@ class IntermediateCircuit:
         self.vertex_layers = []
         self.gate_layers = []
         self.channels = []
+        self.fixed_x = {}             # vertex -> required gate origin x
+        self.output_z_target = None   # required z of the output row
+        self.io_positions = []        # (name, 'input'|'output', x, z) after gen_circuit
+
+    def set_pin_plan(self, plan):
+        """Apply a constraints.PinPlan; call after load_graph, before routing."""
+        rows = {'input': (self.vertex_layers[0], VertexType.INPUT, plan.inputs),
+                'output': (self.vertex_layers[-1], VertexType.OUTPUT, plan.outputs)}
+        self.fixed_x = {}
+        for kind, (row, vtype, wanted) in rows.items():
+            found = {v.name: v for v in row if v.type == vtype}
+            missing = [name for name in wanted if name not in found]
+            if missing:
+                raise ConstraintError(f'Constrained {kind} pins are not on the {kind} row: {missing}')
+            self.fixed_x.update({found[name]: x for name, x in wanted.items()})
+        self.output_z_target = plan.output_z
 
     def load_graph(self, graph):
         self.lut_stats = getattr(graph,'lut_stats',{})
@@ -367,7 +384,10 @@ class IntermediateCircuit:
         """
         if placement not in ('compact','legacy'):
             raise ValueError("placement must be 'compact' or 'legacy'")
+        fixed = self.fixed_x
         if placement == 'legacy':
+            if fixed:
+                raise ConstraintError('Pin constraints require compact placement')
             self._place_legacy()
             self.placement_stats = {'method':'legacy'}
             return
@@ -386,6 +406,11 @@ class IntermediateCircuit:
         width = max(packed_width(gs) for gs in self.gate_layers)
         gates = {v:g for vs,gs in zip(self.vertex_layers,self.gate_layers)
                  for v,g in zip(vs,gs)}
+        # Constrained rows start from a legal layout, so the best snapshot
+        # always honours the constraints; the budget grows to reach them.
+        for i,vs in enumerate(self.vertex_layers):
+            if any(v in fixed for v in vs):
+                width = max(width,self._seed_fixed_row(i))
 
         def snapshot():
             return [(list(vs),list(gs),[g.x_offset for g in gs])
@@ -416,9 +441,10 @@ class IntermediateCircuit:
             return lengths + 2*sum(spans) + 4*crossing
 
         def optimize_row(i, reorder):
+            """Returns False if constrained gates cannot keep their x in this order."""
             vs,gs = self.vertex_layers[i],self.gate_layers[i]
             if not vs:
-                return
+                return True
             incident = {v:[] for v in vs}
             for _,u,ox,oy,v,ix,iy,same in self._placement_edges():
                 if u in incident:
@@ -428,18 +454,20 @@ class IntermediateCircuit:
             if reorder:
                 # Desired gate origins use pin coordinates, not gate indices.
                 pairs = sorted(zip(vs,gs), key=lambda p:
-                               (sum(incident[p[0]])/len(incident[p[0]])
+                               (fixed[p[0]] if p[0] in fixed else
+                                sum(incident[p[0]])/len(incident[p[0]])
                                 if incident[p[0]] else p[1].x_offset))
                 vs,gs = [v for v,g in pairs],[g for v,g in pairs]
                 self.vertex_layers[i],self.gate_layers[i] = vs,gs
             # Shortest-path DP over possible even origins. Prefix minima make
             # this O((gates + edges) * width), not an enumeration of gap layouts.
+            # A constrained gate has exactly one candidate origin (any parity).
             costs, parents = {}, []
             for j,(v,g) in enumerate(zip(vs,gs)):
                 next_costs, parent = {}, {}
                 options = sorted(costs)
                 k, best_cost, best_x = 0, float('inf'), None
-                for x in range(0,width-g.size_x+1,2):
+                for x in ([fixed[v]] if v in fixed else range(0,width-g.size_x+1,2)):
                     if j:
                         limit = x-gs[j-1].size_x-1
                         while k < len(options) and options[k] <= limit:
@@ -455,17 +483,23 @@ class IntermediateCircuit:
                 costs = next_costs
                 parents.append(parent)
             if not costs:
+                if any(v in fixed for v in vs):
+                    return False
                 raise ValueError('Gate row does not fit its compact width budget')
             x = min(costs,key=lambda x:(costs[x],x))
             for j in range(len(gs)-1,-1,-1):
                 gs[j].x_offset = x
                 x = parents[j][x]
+            return True
 
         best, best_score = snapshot(),score()
         for sweep in range(8):
             order = range(len(self.gate_layers)) if sweep % 2 else range(len(self.gate_layers)-1,-1,-1)
             for i in order:
-                optimize_row(i,True)
+                before = snapshot() if fixed else None
+                if not optimize_row(i,True):
+                    restore(before)
+                    continue
                 candidate = score()
                 if candidate < best_score:
                     best,best_score = snapshot(),candidate
@@ -478,16 +512,46 @@ class IntermediateCircuit:
                     before = snapshot()
                     for row in (self.vertex_layers[i],self.gate_layers[i]):
                         row[j],row[j+1] = row[j+1],row[j]
-                    optimize_row(i,False)
-                    candidate = score()
-                    if candidate < best_score:
+                    candidate = score() if optimize_row(i,False) else None
+                    if candidate is not None and candidate < best_score:
                         best,best_score,improved = snapshot(),candidate,True
                     else:
                         restore(before)
             if not improved:
                 break
+        moved = [v.name for v,x in fixed.items() if gates[v].x_offset != x]
+        if moved:
+            raise ValueError(f'Placement failed to honour pin constraints for {moved}')
         self.placement_stats = {'method':'compact','row_width_budget':width,
-                                'estimated_wiring_cost':best_score}
+                                'estimated_wiring_cost':best_score,
+                                'fixed_pins':len(fixed)}
+
+    def _seed_fixed_row(self, i):
+        """Legal start for a constrained row; returns the extent it needs.
+
+        Fixed gates take their x. The others keep their order and take the
+        first even origin that leaves one block of air to every placed gate.
+        """
+        vs,gs = self.vertex_layers[i],self.gate_layers[i]
+        placed = [(self.fixed_x[v],v,g) for v,g in zip(vs,gs) if v in self.fixed_x]
+        for v,g in zip(vs,gs):
+            if v in self.fixed_x:
+                continue
+            x = 0
+            while True:
+                clash = [ox+og.size_x for ox,_,og in placed
+                         if x < ox+og.size_x+1 and ox < x+g.size_x+1]
+                if not clash:
+                    break
+                x = max(clash)+1
+                x += x % 2
+            placed.append((x,v,g))
+        placed.sort(key=lambda p:p[0])
+        self.vertex_layers[i] = [v for _,v,_ in placed]
+        self.gate_layers[i] = [g for _,_,g in placed]
+        for x,_,g in placed:
+            g.x_offset = x
+        return max((x+g.size_x for x,_,g in placed),default=0)
 
     def prepare_routing_jobs(self, placement='compact'):
         """Place gates and expose lightweight jobs for routing/profiling."""
@@ -625,9 +689,27 @@ class IntermediateCircuit:
             sz += glz; lz.append(glz)
         for c in self.channels:
             sx = max(sx, c.size_x()); sy = max(sy, c.circuit.size_y); sz += c.size_z()
+        # A constrained output row is reached by extending every output wire
+        # straight south; the repeater postprocessor restores their power.
+        self.natural_output_z = sz - lz[-1] if lz else 0
+        pad = 0
+        if self.output_z_target is not None:
+            pad = self.output_z_target - self.natural_output_z
+            if pad < 0:
+                raise ConstraintError(f'Outputs are constrained to z={self.output_z_target}, but this '
+                                 f'circuit needs its output row at z>={self.natural_output_z}')
+            sz += pad
         circ, sources, gr, zoff = Circuit(sx, sy, sz), [], set(), 0
         required_air = set()
+        self.io_positions = []
         for i, layer in enumerate(self.gate_layers):
+            if pad and i == len(self.gate_layers) - 1:
+                for v, g in zip(self.vertex_layers[i], layer):
+                    for px, py in self._get_pins(v, g, False, True):
+                        for z in range(zoff, zoff + pad):
+                            circ.set_block(px, py - 1, z, "minecraft:white_wool")
+                            circ.set_block(px, py, z, "minecraft:redstone_wire")
+                zoff += pad
             # Place brick floor under the gate layer
             min_x_layer = min(g.x_offset for g in layer) if layer else 0
             max_x_layer = max(g.x_offset + g.size_x for g in layer) if layer else sx
@@ -637,6 +719,9 @@ class IntermediateCircuit:
                     
             for j, g in enumerate(layer):
                 v = self.vertex_layers[i][j]
+                if v.type in (VertexType.INPUT, VertexType.OUTPUT):
+                    kind = 'input' if v.type == VertexType.INPUT else 'output'
+                    self.io_positions.append((v.name, kind, g.x_offset, zoff))
                 for (lx, ly, lz_pos), b in g.blocks.items():
                     circ.set_block(g.x_offset + lx, ly, zoff + lz_pos, b)
                     if "repeater" in b: gr.add((g.x_offset + lx, ly, zoff + lz_pos))
